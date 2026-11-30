@@ -1,7 +1,7 @@
 // Vercel: /api/ai.js  — Blog Saransh (public) + AI Blog Writer (sirf Super Admin)
 // Free option: GEMINI_API_KEY (Google AI Studio). Paid option: ANTHROPIC_API_KEY. Dono me se ek Vercel > Settings > Environment Variables me daalein (key kisi ko na bhejein).
 const MODEL = process.env.AI_MODEL || 'claude-haiku-5-5';
-const GMODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GMODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const SB_URL = process.env.SUPABASE_URL || 'https://njybqxigblkvbxjswkmv.supabase.co';
 const SB_KEY = process.env.SUPABASE_ANON_KEY || 'sb_publishable_uOQ3xm3JA_yyVlu9bS0-Ng_Jait-hiw';
 const LANG = { hi: 'Hindi (Devanagari)', mr: 'Marathi (Devanagari)', en: 'English' };
@@ -13,21 +13,40 @@ function limited(key, max, ms) {
   if (hits.size > 5000) hits.clear();
   return false;
 }
-async function gemini(system, user, max) {
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(GMODEL) + ':generateContent', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: { maxOutputTokens: max } })
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error((j.error && j.error.message) || ('ai_http_' + r.status));
-  const c = (j.candidates || [])[0];
-  return (((c && c.content && c.content.parts) || []).map(x => x.text || '').join('')).trim();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function gemini(system, user, max, deadline) {
+  const models = [GMODEL].concat(String(process.env.GEMINI_FALLBACK || '').split(',').map(x => x.trim()).filter(Boolean));
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    for (const m of models) {
+      const left = deadline - Date.now();
+      if (left < 1500) throw lastErr || new Error('ai_timeout');
+      let r;
+      try {
+        r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(m) + ':generateContent', {
+          method: 'POST', signal: AbortSignal.timeout(left),
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+          body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: { maxOutputTokens: max } })
+        });
+      } catch (e) { throw new Error('ai_timeout: Google ne samay par jawab nahi diya'); }
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const c = (j.candidates || [])[0];
+        return (((c && c.content && c.content.parts) || []).map(x => x.text || '').join('')).trim();
+      }
+      const msg = (j.error && j.error.message) || ('ai_http_' + r.status);
+      lastErr = new Error(msg);
+      if (!(r.status === 503 || r.status === 429 || /high demand|overloaded|try again/i.test(msg))) throw lastErr;
+    }
+    if (attempt < 2 && deadline - Date.now() > 3000) await sleep(1000 * (attempt + 1));
+  }
+  throw lastErr || new Error('ai_failed');
 }
-async function claude(system, user, max) {
-  if (!process.env.ANTHROPIC_API_KEY) return gemini(system, user, max);
+async function claude(system, user, max, budget) {
+  const deadline = Date.now() + (budget || 8000);
+  if (!process.env.ANTHROPIC_API_KEY) return gemini(system, user, max, deadline);
   const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
+    method: 'POST', signal: AbortSignal.timeout(Math.max(1500, deadline - Date.now())),
     headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
     body: JSON.stringify({ model: MODEL, max_tokens: max, system, messages: [{ role: 'user', content: user }] })
   });
@@ -90,7 +109,7 @@ module.exports = async (req, res) => {
       if (!title) return res.status(400).json({ error: 'title' });
       const out = await claude(
         'You write helpful, practical blog articles for the website of an interest-free cooperative credit society in Majalgaon, India. Write in ' + LANG[lang] + '. Length 500 to 700 words. Plain text only, no markdown symbols. Structure: a short introduction paragraph, 4 to 6 sections each starting with a heading line beginning with "▶ " followed by 1-2 short paragraphs or "• " bullet lines, and a closing paragraph. Be accurate and general. Do NOT invent society-specific rates, fees, rules, dates, numbers or promises of returns. For religious or legal matters give general information only and advise consulting a qualified scholar or professional. Tone: warm, simple, respectful.',
-        'Title: ' + title + '\nNotes / key points to cover:\n' + notes, 1800);
+        'Title: ' + title + '\nNotes / key points to cover:\n' + notes, 1800, 55000);
       return res.status(200).json({ text: out });
     }
     return res.status(400).json({ error: 'mode' });
